@@ -13,6 +13,12 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
+      - name: Free runner disk space
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/share/boost /usr/local/lib/android/sdk/ndk /usr/local/lib/android/sdk/system-images /usr/local/lib/android/sdk/emulator
+          sudo docker image prune -af || true
+          df -h
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
@@ -25,7 +31,10 @@ jobs:
         with:
           packages: "platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.0.11718014"
       - name: Build pinned QNN-enabled native libraries
-        run: bash android/build-npu-engine.sh
+        run: |
+          bash android/build-npu-engine.sh
+          rm -rf "$RUNNER_TEMP/localasr-qnn"
+          df -h
       - name: Compile application without model assets
         working-directory: android
         run: gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon --max-workers=1 -Dorg.gradle.jvmargs='-Xmx2g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8'
@@ -52,13 +61,16 @@ jobs:
                   dst.write(archive, "assets/models/" + archive.name, compress_type=zipfile.ZIP_STORED)
                   print("Bundled", archive.name, archive.stat().st_size, flush=True)
           PY
+          rm -rf android/app/build/bundled-assets
           tools="$ANDROID_HOME/build-tools/35.0.0"
           "$tools/zipalign" -P 16 -f 4 full-unsigned.apk full-aligned.apk
+          rm full-unsigned.apk
+          df -h
           key="$RUNNER_TEMP/localasr-debug.keystore"
           keytool -genkeypair -keystore "$key" -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=LocalASR Debug,O=LocalASR,C=US"
           "$tools/apksigner" sign --ks "$key" --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android --out LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE.apk full-aligned.apk
           "$tools/zipalign" -c -P 16 4 LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE.apk
-          rm full-unsigned.apk full-aligned.apk
+          rm full-aligned.apk
       - name: Verify APK signature and NPU runtime
         run: |
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE.apk
