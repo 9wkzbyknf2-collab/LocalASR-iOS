@@ -54,7 +54,9 @@ jobs:
           PY
           tools="$ANDROID_HOME/build-tools/35.0.0"
           "$tools/zipalign" -P 16 -f 4 full-unsigned.apk full-aligned.apk
-          "$tools/apksigner" sign --ks "$HOME/.android/debug.keystore" --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android --out LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE.apk full-aligned.apk
+          key="$RUNNER_TEMP/localasr-debug.keystore"
+          keytool -genkeypair -keystore "$key" -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=LocalASR Debug,O=LocalASR,C=US"
+          "$tools/apksigner" sign --ks "$key" --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android --out LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE.apk full-aligned.apk
           "$tools/zipalign" -c -P 16 4 LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE.apk
           rm full-unsigned.apk full-aligned.apk
       - name: Verify APK signature and NPU runtime
