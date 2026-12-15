@@ -30,7 +30,7 @@ jobs:
         run: python3 android/bundle-models.py
       - name: Compile and sign full offline APK
         working-directory: android
-        run: gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon
+        run: gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon --max-workers=1 -Dorg.gradle.jvmargs='-Xmx5g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8' -Pkotlin.compiler.execution.strategy=in-process
       - name: Verify APK signature and NPU runtime
         run: |
           cp android/app/build/outputs/apk/debug/app-debug.apk LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE.apk
