@@ -9,17 +9,36 @@ permissions:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - run: brew install xcodegen
       - run: xcodegen generate
       - run: xcodebuild -project LocalASR.xcodeproj -scheme LocalASR -configuration Release -sdk iphoneos -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+      - name: Download offline model weights
+        run: |
+          set -euo pipefail
+          mkdir -p weights
+          cd weights
+          base=https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models
+          p=sherpa-onnx-paraformer-zh-small-2024-03-09
+          w=sherpa-onnx-whisper-small
+          curl -fL --retry 3 "$base/$p.tar.bz2" -o p.tar.bz2
+          curl -fL --retry 3 "$base/$w.tar.bz2" -o w.tar.bz2
+          tar xjf p.tar.bz2
+          tar xjf w.tar.bz2
+          app=../build/Build/Products/Release-iphoneos/LocalASR.app
+          cp "$p/model.int8.onnx" "$app/paraformer.onnx"
+          cp "$p/tokens.txt" "$app/paraformer-tokens.txt"
+          cp "$w/small-encoder.int8.onnx" "$app/whisper-encoder.onnx"
+          cp "$w/small-decoder.int8.onnx" "$app/whisper-decoder.onnx"
+          cp "$w/small-tokens.txt" "$app/whisper-tokens.txt"
+          ls -lh "$app"/*.onnx
       - run: |
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/LocalASR.app Payload/
-          zip -qr LocalASR-unsigned-prototype.ipa Payload
+          zip -qr LocalASR-unsigned-beta.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
-          name: LocalASR-unsigned-prototype
-          path: LocalASR-unsigned-prototype.ipa
+          name: LocalASR-unsigned-beta
+          path: LocalASR-unsigned-beta.ipa
