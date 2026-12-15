@@ -1,0 +1,51 @@
+name: Build Xiaomi Android APK
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Install Android SDK
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      - name: Download native engine and offline models
+        run: |
+          set -euo pipefail
+          mkdir -p android/app/libs android/app/src/main/assets
+          curl -fL --retry 3 https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.3/sherpa-onnx-static-link-onnxruntime-2.0.3.aar -o android/app/libs/sherpa.aar
+          mkdir -p weights
+          cd weights
+          base=https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models
+          p=sherpa-onnx-paraformer-zh-small-2024-03-09
+          w=sherpa-onnx-whisper-small
+          curl -fL --retry 3 "$base/$p.tar.bz2" -o p.tar.bz2
+          curl -fL --retry 3 "$base/$w.tar.bz2" -o w.tar.bz2
+          tar xjf p.tar.bz2
+          tar xjf w.tar.bz2
+          a=../android/app/src/main/assets
+          cp "$p/model.int8.onnx" "$a/paraformer.onnx"
+          cp "$p/tokens.txt" "$a/paraformer-tokens.txt"
+          cp "$w/small-encoder.int8.onnx" "$a/whisper-encoder.onnx"
+          cp "$w/small-decoder.int8.onnx" "$a/whisper-decoder.onnx"
+          cp "$w/small-tokens.txt" "$a/whisper-tokens.txt"
+      - name: Compile and sign debug APK
+        working-directory: android
+        run: gradle :app:assembleDebug --no-daemon
+      - name: Verify APK signature
+        run: |
+          cp android/app/build/outputs/apk/debug/app-debug.apk LocalASR-Xiaomi-beta.apk
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose LocalASR-Xiaomi-beta.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LocalASR-Xiaomi-beta
+          path: LocalASR-Xiaomi-beta.apk
