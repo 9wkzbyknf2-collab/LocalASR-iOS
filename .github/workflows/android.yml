@@ -26,14 +26,39 @@ jobs:
           packages: "platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.0.11718014"
       - name: Build pinned QNN-enabled native libraries
         run: bash android/build-npu-engine.sh
+      - name: Compile application without model assets
+        working-directory: android
+        run: gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon --max-workers=1 -Dorg.gradle.jvmargs='-Xmx2g -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8'
       - name: Download and verify all five offline model archives
         run: python3 android/bundle-models.py
-      - name: Compile and sign full offline APK
-        working-directory: android
-        run: gradle :app:testDebugUnitTest :app:assembleDebug --no-daemon --max-workers=1 -Dorg.gradle.jvmargs='-Xmx5g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8' -Pkotlin.compiler.execution.strategy=in-process
+      - name: Stream model archives into APK, align and sign
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, shutil, zipfile
+          base = pathlib.Path("android/app/build/outputs/apk/debug/app-debug.apk")
+          models = pathlib.Path("android/app/build/bundled-assets/models")
+          archives = sorted(models.glob("*.tar.bz2"))
+          assert len(archives) == 5
+          with zipfile.ZipFile(base) as src, zipfile.ZipFile("full-unsigned.apk", "w", allowZip64=False) as dst:
+              for info in src.infolist():
+                  name = info.filename.upper()
+                  if name == "META-INF/MANIFEST.MF" or (name.startswith("META-INF/") and (name.endswith((".SF", ".RSA", ".DSA", ".EC")) or name.split("/")[-1].startswith("SIG-"))):
+                      continue
+                  assert not info.filename.startswith("assets/models/")
+                  with src.open(info) as inp, dst.open(info, "w") as out:
+                      shutil.copyfileobj(inp, out, 1024 * 1024)
+              for archive in archives:
+                  dst.write(archive, "assets/models/" + archive.name, compress_type=zipfile.ZIP_STORED)
+                  print("Bundled", archive.name, archive.stat().st_size, flush=True)
+          PY
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          "$tools/zipalign" -P 16 -f 4 full-unsigned.apk full-aligned.apk
+          "$tools/apksigner" sign --ks "$HOME/.android/debug.keystore" --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android --out LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE.apk full-aligned.apk
+          "$tools/zipalign" -c -P 16 4 LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE.apk
+          rm full-unsigned.apk full-aligned.apk
       - name: Verify APK signature and NPU runtime
         run: |
-          cp android/app/build/outputs/apk/debug/app-debug.apk LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE.apk
           "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE.apk
           unzip -l LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE.apk | grep -E 'libQnnHtpV81|libsherpa-onnx-jni|libQnnHtp.so|libQnnSystem.so'
           for lib in libQnnHtpV81Stub.so libQnnHtpV81Skel.so libQnnHtp.so libQnnSystem.so libsherpa-onnx-jni.so; do
