@@ -23,6 +23,7 @@ class MainActivity: Activity() {
  private lateinit var pick:Button
  private lateinit var save:Button
  private lateinit var stop:Button
+ private lateinit var prepare:Button
  private lateinit var progress:ProgressBar
  private var uri:Uri?=null
  private var pending=""
@@ -36,9 +37,11 @@ class MainActivity: Activity() {
   uri=state?.getString("uri")?.let{Uri.parse(it)}
   pending=state?.getString("pending")?:""
   val root=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(32,32,32,32)}
-  root.addView(TextView(this).apply{text="LocalASR · 本地双模型转录";textSize=24f})
+  root.addView(TextView(this).apply{text="LocalASR · SM8850 五模型 NPU";textSize=24f})
+  root.addView(TextView(this).apply{text=NpuModels.device()+"\n首次下载安装五模型约 1.37GB；转录不联网。";textSize=14f})
+  prepare=Button(this).apply{text="安装 / 检查五个 NPU 模型";setOnClickListener{startForegroundService(Intent(this@MainActivity,TranscriptionService::class.java).setAction(TranscriptionService.PREPARE))}};root.addView(prepare)
   pick=Button(this).apply{text="导入录音或视频";setOnClickListener{startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply{type="*/*";addCategory(Intent.CATEGORY_OPENABLE);putExtra(Intent.EXTRA_MIME_TYPES,arrayOf("audio/*","video/*"))},1)}};root.addView(pick)
-  start=Button(this).apply{text="开始离线转录";setOnClickListener{
+  start=Button(this).apply{text="开始五模型 NPU 转录";setOnClickListener{
    val u=uri?:return@setOnClickListener
    start.isEnabled=false;pick.isEnabled=false;save.isEnabled=false
    val i=Intent(this@MainActivity,TranscriptionService::class.java).setData(u).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -48,7 +51,7 @@ class MainActivity: Activity() {
   progress=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply{max=100};root.addView(progress)
   status=TextView(this).apply{text="支持锁屏及后台转录";textSize=16f};root.addView(status)
   save=Button(this).apply{text="导出 TXT / SRT / 核对报告";setOnClickListener{
-   val names=TranscriptionService.snapshot.results.keys.toTypedArray()
+   val names=resultFiles().keys.toTypedArray()
    android.app.AlertDialog.Builder(this@MainActivity).setItems(names){_,i->pending=names[i];startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply{type="text/plain";addCategory(Intent.CATEGORY_OPENABLE);putExtra(Intent.EXTRA_TITLE,pending)},2)}.show()
   }};root.addView(save)
   output=TextView(this).apply{textSize=16f;setTextIsSelectable(true)}
@@ -59,15 +62,16 @@ class MainActivity: Activity() {
  override fun onStart(){super.onStart();handler.post(refresh)}
  override fun onStop(){handler.removeCallbacks(refresh);super.onStop()}
  override fun onSaveInstanceState(out:Bundle){super.onSaveInstanceState(out);out.putString("uri",uri?.toString());out.putString("pending",pending)}
+ private fun resultFiles():Map<String,String>{val s=TranscriptionService.snapshot;if(s.results.isNotEmpty())return s.results;return java.io.File(filesDir,"last-results").listFiles()?.filter{it.isFile}?.associate{it.name to it.readText()}?:emptyMap()}
  private fun render(){
   val s=TranscriptionService.snapshot
-  pick.isEnabled=!s.running;start.isEnabled=!s.running&&uri!=null;stop.isEnabled=s.running;save.isEnabled=!s.running&&s.results.isNotEmpty()
+  prepare.isEnabled=!s.running&&NpuModels.supported();pick.isEnabled=!s.running;start.isEnabled=!s.running&&uri!=null&&NpuModels.allReady(this)&&NpuModels.supported();stop.isEnabled=s.running;save.isEnabled=!s.running&&(s.results.isNotEmpty()||(java.io.File(filesDir,"last-results").listFiles()?.isNotEmpty()==true))
   if(last!==s){last=s;status.text=s.status;output.text=s.output;progress.progress=s.progress}
  }
  override fun onActivityResult(req:Int,res:Int,data:Intent?){
   super.onActivityResult(req,res,data);if(res!=RESULT_OK)return
   val u=data?.data?:return
   if(req==1){uri=u;try{contentResolver.takePersistableUriPermission(u,Intent.FLAG_GRANT_READ_URI_PERMISSION)}catch(_:Exception){};render();status.text="已选择文件，支持锁屏转录"}
-  if(req==2){try{val text=TranscriptionService.snapshot.results[pending]?:error("结果不可用");contentResolver.openOutputStream(u)?.use{it.write(text.toByteArray(Charsets.UTF_8))};status.text="已导出 "+pending}catch(e:Exception){status.text=e.toString()}}
+  if(req==2){try{val text=resultFiles()[pending]?:error("结果不可用");contentResolver.openOutputStream(u)?.use{it.write(text.toByteArray(Charsets.UTF_8))};status.text="已导出 "+pending}catch(e:Exception){status.text=e.toString()}}
  }
 }

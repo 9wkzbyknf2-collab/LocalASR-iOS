@@ -29,6 +29,7 @@ class TranscriptionService: Service() {
   private const val CHANNEL="localasr_transcription"
   private const val ID=173
   const val STOP="org.localasr.android.STOP"
+  const val PREPARE="org.localasr.android.PREPARE"
  }
  @Volatile private var cancelled=false
  private var worker:Thread?=null
@@ -44,16 +45,17 @@ class TranscriptionService: Service() {
   return b.build()
  }
  override fun onStartCommand(intent:Intent?,flags:Int,startId:Int):Int {
-  if(intent?.action==STOP){cancelled=true;return START_NOT_STICKY}
+  if(intent?.action==STOP){cancelled=true;if(worker==null)stopSelf();return START_NOT_STICKY}
   if(worker!=null)return START_NOT_STICKY
   val u=intent?.data
-  if(u==null){stopSelf();return START_NOT_STICKY}
+  val preparing=intent?.action==PREPARE
+  if(u==null&&!preparing){stopSelf();return START_NOT_STICKY}
   cancelled=false
-  snapshot=Snapshot(true,"加载离线模型…")
+  snapshot=Snapshot(true,if(preparing)"准备 NPU 模型…" else "启动五模型 NPU 转录…")
   startForeground(ID,notification(snapshot,true))
   try {
    wake=getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"LocalASR:Transcription").apply {setReferenceCounted(false);acquire(6L*60*60*1000)}
-   worker=Thread { process(u) }.also {it.start()}
+   worker=Thread { if(preparing)prepare() else process(requireNotNull(u)) }.also {it.start()}
   } catch(e:Throwable){snapshot=Snapshot(status="启动失败："+e.message);finish()}
   return START_NOT_STICKY
  }
@@ -65,38 +67,75 @@ class TranscriptionService: Service() {
   stopSelf()
  }
  override fun onDestroy(){cancelled=true;wake?.let {if(it.isHeld)it.release()};super.onDestroy()}
- private fun recognizer(whisper:Boolean):OfflineRecognizer {
-  val m=if(whisper) OfflineModelConfig(whisper=OfflineWhisperModelConfig(encoder="whisper-encoder.onnx",decoder="whisper-decoder.onnx",language="zh",task="transcribe"),tokens="whisper-tokens.txt",numThreads=4,modelType="whisper") else OfflineModelConfig(paraformer=OfflineParaformerModelConfig(model="paraformer.onnx"),tokens="paraformer-tokens.txt",numThreads=4,modelType="paraformer")
-  return OfflineRecognizer(assetManager=assets,config=OfflineRecognizerConfig(modelConfig=m))
+ private fun update(message:String,pct:Int,preview:String=snapshot.output){
+  snapshot=Snapshot(true,message,pct.coerceIn(0,99),preview)
+  try{manager.notify(ID,notification(snapshot,true))}catch(_:Exception){}
  }
- private fun recognize(r:OfflineRecognizer,a:FloatArray,rate:Int):String {
-  val s=r.createStream()
-  try { s.acceptWaveform(a,rate); r.decode(s); return r.getResult(s).text } finally { s.release() }
+ private fun prepare(){
+  try{NpuModels.prepare(this,{checkCancelled()}){msg,pct->update(msg,pct)};snapshot=Snapshot(status="五个 NPU 模型已安装；可完全离线转录",progress=100)}
+  catch(e:Throwable){snapshot=Snapshot(status=if(cancelled)"模型安装已停止；已校验的模型保留" else "模型准备失败："+(e.message?:e.toString()))}
+  finally{finish()}
  }
- private fun norm(s:String)=s.lowercase().filter { it.isLetterOrDigit() }
- private fun ts(v:Double):String { val n=(v*1000).toLong(); return String.format(Locale.US,"%02d:%02d:%02d,%03d",n/3600000,n/60000%60,n/1000%60,n%1000) }
+ private fun thermalPause(){
+  if(Build.VERSION.SDK_INT<29)return
+  val pm=getSystemService(PowerManager::class.java)
+  val prior=snapshot.status;var paused=false
+  while(pm.currentThermalStatus>=PowerManager.THERMAL_STATUS_SEVERE){
+   checkCancelled();if(!paused){paused=true;update("设备温度过高，自动等待降温",snapshot.progress)}
+   Thread.sleep(1000)
+  }
+  if(paused)update(prior,snapshot.progress)
+ }
+ private fun ts(v:Double):String {val n=(v*1000).toLong();return String.format(Locale.US,"%02d:%02d:%02d,%03d",n/3600000,n/60000%60,n/1000%60,n%1000)}
  private fun clean(s:String)=s.replace(Regex("(^|[，。！？；、\\s])(?:嗯+|呃+|额+)(?=[，。！？；、\\s]|$)"),"$"+"1")
+ data class Segment(val begin:Double,val end:Double)
  private fun process(u:Uri){
-  try {
-   val p=recognizer(false); try { val w=recognizer(true); try {
-    val raw=StringBuilder(); val edited=StringBuilder(); val srt=StringBuilder(); val check=StringBuilder(); var count=0; var seconds=0.0
-    decode(u) { a,rate,total ->
-     checkCancelled()
-     val t=seconds; seconds+=a.size.toDouble()/rate
-     val x=recognize(p,a,rate); checkCancelled(); val y=recognize(w,a,rate); val diff=norm(x)!=norm(y)
-     if(x.isNotBlank()||y.isNotBlank()){
-      count++; val line=if(x.isBlank())y else if(diff)x else clean(x).ifBlank{x}
-      raw.appendLine(x); edited.appendLine(line); srt.appendLine(count).appendLine(ts(t)+" --> "+ts(seconds)).appendLine(line).appendLine()
-      if(diff)check.appendLine(ts(t)).appendLine("主："+x).appendLine("核："+y).appendLine()
+  try{
+   require(NpuModels.supported()){"设备不是 SM8850："+NpuModels.device()}
+   require(NpuModels.allReady(this)){"请先安装五个 NPU 模型"}
+   val times=mutableListOf<Segment>()
+   val transcripts=mutableListOf<List<String>>()
+   val report=StringBuilder("设备：").appendLine(NpuModels.device()).appendLine("模型推理：QNN HTP / v81；不启用 CPU 或 GPU 推理回退。实际设备执行后端待真机日志验证。")
+   val begin=android.os.SystemClock.elapsedRealtime()
+   for((index,pack) in NpuModels.packs.withIndex()){
+    checkCancelled();thermalPause();update("加载 "+pack.name+" / NPU（"+(index+1)+"/5）",index*20)
+    val out=mutableListOf<String>();var seconds=0.0
+    val t0=android.os.SystemClock.elapsedRealtime()
+    NpuModels.engine(this,pack).use{engine->
+     decode(u){a,rate,total->
+      checkCancelled();thermalPause()
+      val start=seconds;seconds+=a.size.toDouble()/rate
+      if(index==0)times.add(Segment(start,seconds))
+      else {val ref=times.getOrNull(out.size)?:error("音频分片数不一致");require(kotlin.math.abs(ref.begin-start)<0.02&&kotlin.math.abs(ref.end-seconds)<0.02){"音频分片时间不一致"}}
+      // Avoid hallucination on digital silence only; ordinary quiet speech is still included.
+      val text=if(a.all{kotlin.math.abs(it)<0.000001f})"" else engine.recognize(a,rate)
+      out.add(text)
+      val pct=index*20+if(total>0)(seconds/total*20).toInt().coerceIn(0,19) else 0
+      update(pack.name+" · "+(index+1)+"/5 · "+ts(seconds),pct,if(index==0)out.takeLast(30).joinToString("\n") else snapshot.output)
      }
-     snapshot=Snapshot(true,"已处理 "+ts(seconds),if(total>0)(seconds/total*100).toInt().coerceIn(0,99) else 0,edited.toString().takeLast(12000))
-     manager.notify(ID,notification(snapshot,true))
     }
-    checkCancelled()
-    val results=linkedMapOf("原始逐字稿.txt" to raw.toString(),"精简逐字稿.txt" to edited.toString(),"字幕.srt" to srt.toString(),"待核对.txt" to check.toString())
-    snapshot=Snapshot(false,"完成，共 "+count+" 段",100,edited.toString(),results)
-   }finally{w.release()}}finally{p.release()}
-  }catch(e:Throwable){snapshot=snapshot.copy(running=false,status=if(cancelled)"已停止转录" else "识别失败："+e.toString())}
+    require(out.size==times.size){"音频分片数不一致"}
+    transcripts.add(out)
+    report.appendLine(pack.name+"：请求 QNN HTP，"+out.size+" 段，耗时 "+(android.os.SystemClock.elapsedRealtime()-t0)/1000.0+" 秒")
+   }
+   require(times.isNotEmpty()){"没有可转录音频"}
+   update("五模型对齐投票中…",99)
+   val raw=StringBuilder();val srt=StringBuilder();val edited=StringBuilder();val check=StringBuilder();var count=0
+   for(i in times.indices){
+    checkCancelled();val variants=transcripts.map{it[i]}
+    val vote=Consensus.vote(variants);val line=clean(vote.text).ifBlank{vote.text}
+    raw.appendLine(variants[0])
+    if(line.isNotBlank()){count++;edited.appendLine(line);srt.appendLine(count).appendLine(ts(times[i].begin)+" --> "+ts(times[i].end)).appendLine(line).appendLine()}
+    if(vote.uncertain){check.appendLine(ts(times[i].begin)+" --> "+ts(times[i].end));NpuModels.packs.forEachIndexed{j,p->check.appendLine(p.name+"："+variants[j])}; check.appendLine("投票："+line).appendLine()}
+   }
+   report.appendLine("音频秒："+times.last().end).appendLine("总耗时秒："+(android.os.SystemClock.elapsedRealtime()-begin)/1000.0)
+   val results=linkedMapOf("五模型投票逐字稿.txt" to edited.toString(),"Paraformer原始逐字稿.txt" to raw.toString(),"字幕.srt" to srt.toString(),"待核对.txt" to check.toString(),"性能报告.txt" to report.toString())
+   NpuModels.packs.forEachIndexed{j,p->results[p.name+"-原始逐字稿.txt"]=transcripts[j].joinToString("\n")}
+   // Completed exports survive Activity recreation and process restarts.
+   val saved=java.io.File(filesDir,"last-results");saved.mkdirs()
+   for((name,body) in results)java.io.File(saved,name).writeText(body)
+   snapshot=Snapshot(false,"完成 · 五模型 NPU 投票 · "+count+" 段",100,edited.toString(),results)
+  }catch(e:Throwable){snapshot=snapshot.copy(running=false,status=if(cancelled)"已停止转录" else "NPU 转录失败（未自动改用 CPU/GPU）："+e.toString())}
   finally{finish()}
  }
  private fun decode(u:Uri, consume:(FloatArray,Int,Double)->Unit){
@@ -107,14 +146,23 @@ class TranscriptionService: Service() {
    ex.selectTrack(i); val f=ex.getTrackFormat(i); var rate=f.getInteger(MediaFormat.KEY_SAMPLE_RATE); var ch=f.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
    val total=if(f.containsKey(MediaFormat.KEY_DURATION))f.getLong(MediaFormat.KEY_DURATION)/1e6 else 0.0
    val c=MediaCodec.createDecoderByType(f.getString(MediaFormat.KEY_MIME)!!); codec=c; c.configure(f,null,null,0); c.start()
-   var inputDone=false; var done=false; val info=MediaCodec.BufferInfo(); var chunk=FloatArray(rate*12); var pos=0; var encoding=2
+   var inputDone=false; var done=false; val info=MediaCodec.BufferInfo(); var chunk=FloatArray(rate*9); var pos=0; var encoding=2
+   fun emitFull(){
+    // Look for a quiet 25 ms boundary in the last 1.3 s; carry remaining samples forward.
+    val frame=(rate/40).coerceAtLeast(1);var cut=chunk.size;var best=Float.MAX_VALUE
+    val from=(rate*78/10).coerceAtMost(chunk.size-frame)
+    for(k in from until chunk.size-frame step frame){var e=0f;for(j in k until k+frame)e+=chunk[j]*chunk[j];if(e<best){best=e;cut=k+frame/2}}
+    if(cut<rate*7)cut=chunk.size
+    consume(chunk.copyOf(cut),rate,total)
+    val remain=chunk.size-cut;val next=FloatArray(rate*9);chunk.copyInto(next,0,cut,chunk.size);chunk=next;pos=remain
+   }
    while(!done){
     checkCancelled()
     if(!inputDone){val idx=c.dequeueInputBuffer(10000); if(idx>=0){ val b=c.getInputBuffer(idx)!!; val n=ex.readSampleData(b,0); if(n<0){c.queueInputBuffer(idx,0,0,0,MediaCodec.BUFFER_FLAG_END_OF_STREAM);inputDone=true}else{c.queueInputBuffer(idx,0,n,ex.sampleTime,0);ex.advance()} }}
     val idx=c.dequeueOutputBuffer(info,10000)
-    if(idx==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED){val o=c.outputFormat; rate=o.getInteger(MediaFormat.KEY_SAMPLE_RATE);ch=o.getInteger(MediaFormat.KEY_CHANNEL_COUNT);encoding=if(o.containsKey(MediaFormat.KEY_PCM_ENCODING))o.getInteger(MediaFormat.KEY_PCM_ENCODING) else 2; require(encoding==2||encoding==4){"不支持的 PCM 格式"}; if(pos==0)chunk=FloatArray(rate*12)}
+    if(idx==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED){val o=c.outputFormat; rate=o.getInteger(MediaFormat.KEY_SAMPLE_RATE);ch=o.getInteger(MediaFormat.KEY_CHANNEL_COUNT);encoding=if(o.containsKey(MediaFormat.KEY_PCM_ENCODING))o.getInteger(MediaFormat.KEY_PCM_ENCODING) else 2; require(encoding==2||encoding==4){"不支持的 PCM 格式"}; if(pos==0)chunk=FloatArray(rate*9)}
     if(idx>=0){val b=c.getOutputBuffer(idx)!!; b.position(info.offset);b.limit(info.offset+info.size);b.order(ByteOrder.LITTLE_ENDIAN);val bytes=if(encoding==4)4 else 2
-     while(b.remaining()>=ch*bytes){var sum=0f;repeat(ch){sum+=if(encoding==4)b.float else b.short/32768f};chunk[pos++]=sum/ch;if(pos==chunk.size){consume(chunk,rate,total);chunk=FloatArray(rate*12);pos=0}}
+     while(b.remaining()>=ch*bytes){var sum=0f;repeat(ch){sum+=if(encoding==4)b.float else b.short/32768f};chunk[pos++]=sum/ch;if(pos==chunk.size){emitFull()}}
      done=(info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM)!=0;c.releaseOutputBuffer(idx,false)
     }
    }
