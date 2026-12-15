@@ -2,15 +2,21 @@ name: LocalASR
 options:
   deploymentTarget:
     iOS: '17.0'
+packages:
+  Sherpa:
+    url: https://github.com/k2-fsa/sherpa-onnx
+    branch: master
 targets:
   LocalASR:
     type: application
     platform: iOS
     sources: [App.swift]
+    dependencies:
+      - package: Sherpa
+        product: sherpa-onnx
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.localasr.prototype
         GENERATE_INFOPLIST_FILE: YES
-        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: 本地录音转录
         SWIFT_VERSION: '5.0'
         CODE_SIGNING_ALLOWED: NO
