@@ -7,13 +7,11 @@ import com.k2fsa.sherpa.onnx.*
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import java.io.*
-import java.net.HttpURLConnection
-import java.net.URL
 import java.security.MessageDigest
 
 data class NpuPack(val id:String,val name:String,val tag:String,val archive:String,val sha:String,val size:Long,val names:List<String>)
 object NpuModels {
- private const val ROOT="https://github.com/k2-fsa/sherpa-onnx/releases/download/"
+ private const val ASSET_DIR="models"
  val packs=listOf(
   NpuPack("paraformer","Paraformer","asr-models-qnn-binary","sherpa-onnx-qnn-SM8850-binary-10-seconds-paraformer-zh-2023-03-28-int8.tar.bz2","589e30af117782e6d60cef40a813fc0255c5a6bdd150e160f2ac9390f4241dd7",151647265,listOf("encoder.bin","predictor.bin","decoder.bin","tokens.txt")),
   NpuPack("sensevoice","SenseVoice","asr-models-qnn-binary","sherpa-onnx-qnn-SM8850-binary-10-seconds-sense-voice-zh-en-ja-ko-yue-2024-07-17-int8.tar.bz2","ecbc1ffba39f8e23582b79a199d12e8455425a22ef7b6b18c535ce25fcff2d64",162023574,listOf("model.bin","tokens.txt")),
@@ -31,54 +29,67 @@ object NpuModels {
  }
  fun allReady(c:Context)=packs.all{installed(c,it)}
  fun prepare(c:Context,check:()->Unit,progress:(String,Int)->Unit) {
-  require(supported()){"仅支持 SM8850：${device()}"} 
+  require(supported()){"仅支持 SM8850："+device()}
   val total=packs.sumOf{it.size};var done=0L
-  if(!allReady(c))require(StatFs(root(c).absolutePath).availableBytes>3_000_000_000L){"请保留至少 3GB 可用存储后再安装模型"}
+  val assetNames=c.assets.list(ASSET_DIR)?.toSet()?:emptySet()
+  require(packs.all{it.archive in assetNames}){"完整离线安装包缺少模型，请重新获取完整 APK"}
   for(p in packs){
    check()
    if(!installed(c,p)){
-    val base=root(c);val part=File(base,p.id+".tar.bz2.part");val tmp=File(base,p.id+".extract")
-    // Each archive is obtained from the official release and checked against GitHub asset SHA-256.
+    val base=root(c);val tmp=File(base,p.id+".extract")
+    val asset=ASSET_DIR+"/"+p.archive
+    tmp.deleteRecursively()
+    require(StatFs(base.absolutePath).availableBytes>p.size+128_000_000L){"剩余空间不足，建议预留至少 5GB"}
+    // Validate the archive directly from APK assets; no network or duplicate archive file.
     val md=MessageDigest.getInstance("SHA-256")
-    val con=URL(ROOT+p.tag+"/"+p.archive).openConnection() as HttpURLConnection
-    con.instanceFollowRedirects=true;con.connectTimeout=30000;con.readTimeout=30000
-    try{
-     require(con.responseCode==200){"模型下载失败 HTTP "+con.responseCode}
-     con.inputStream.buffered().use{i->part.outputStream().buffered().use{o->
-      val buf=ByteArray(256*1024);var nbytes=0L;var last=0L
-      while(true){check();val n=i.read(buf);if(n<0)break;o.write(buf,0,n);md.update(buf,0,n);nbytes+=n;require(nbytes<=p.size){"模型大小不匹配"};if(nbytes-last>1_000_000){last=nbytes;progress("下载 "+p.name+" "+(nbytes*100/p.size)+"%",((done+nbytes)*100/total).toInt().coerceIn(0,99))}}
-      require(nbytes==p.size){"下载不完整"}
-     }}
-    }finally{con.disconnect()}
+    c.assets.open(asset).buffered().use{i->
+     val buf=ByteArray(256*1024);var read=0L;var last=0L
+     while(true){check();val count=i.read(buf);if(count<0)break;md.update(buf,0,count);read+=count
+      require(read<=p.size){"内置模型大小不匹配"}
+      if(read-last>=4_000_000){last=read;progress("校验内置 "+p.name+" "+(read*100/p.size)+"%",((done+read/2)*100/total).toInt().coerceIn(0,99))}
+     }
+     require(read==p.size){"内置模型不完整："+p.name}
+    }
     val sha=md.digest().joinToString(""){"%02x".format(it.toInt() and 255)}
-    require(sha==p.sha){"模型校验失败："+p.name}
-    tmp.deleteRecursively();tmp.mkdirs()
-    progress("解压并验证 "+p.name,(done*100/total).toInt())
-    val seen=mutableSetOf<String>()
-    TarArchiveInputStream(BZip2CompressorInputStream(part.inputStream().buffered())).use{tar->
-     while(true){
-      check();val e=tar.nextTarEntry?:break
-      val name=e.name.substringAfterLast('/')
-      if(e.isFile&&name in p.names){require(seen.add(name)){"重复文件"};require(e.size in 1..2_000_000_000L){"不支持的模型长度"}
-       File(tmp,name).outputStream().buffered().use{o->val buf=ByteArray(256*1024);while(true){check();val n=tar.read(buf);if(n<0)break;o.write(buf,0,n)}}
+    require(sha==p.sha){"内置模型校验失败："+p.name}
+    require(tmp.mkdirs()){"无法创建模型临时目录"}
+    try {
+     val seen=mutableSetOf<String>()
+     var extracted=0L;var last=0L
+     progress("本地解压 "+p.name,((done+p.size/2)*100/total).toInt())
+     TarArchiveInputStream(BZip2CompressorInputStream(c.assets.open(asset).buffered())).use{tar->
+      while(true){
+       check();val e=tar.nextTarEntry?:break
+       val name=e.name.substringAfterLast('/')
+       if(e.isFile&&name in p.names){
+        require(seen.add(name)){"重复文件"};require(e.size in 1..2_000_000_000L){"不支持的模型长度"}
+        require(StatFs(base.absolutePath).availableBytes>e.size+64_000_000L){"剩余空间不足，释放存储后重新点击安装"}
+        File(tmp,name).outputStream().buffered().use{o->
+         val buf=ByteArray(256*1024)
+         while(true){check();val count=tar.read(buf);if(count<0)break;o.write(buf,0,count);extracted+=count
+          if(extracted-last>=8_000_000){last=extracted;progress("本地解压 "+p.name+" · "+(extracted/1_000_000)+" MB",((done+p.size/2)*100/total).toInt())}
+         }
+        }
+        require(File(tmp,name).length()==e.size){"解压文件长度不一致："+name}
+       }
       }
      }
-    }
-    require(seen.containsAll(p.names)){"模型包缺少文件："+p.name}
-    File(tmp,"verified.sha256").writeText(p.sha)
-    val d=dir(c,p);d.deleteRecursively();require(tmp.renameTo(d)){"无法安装模型"}
-    part.delete()
-   }
-   done+=p.size;progress(p.name+" 已就绪",(done*100/total).toInt())
+     require(seen.containsAll(p.names)){"模型包缺少文件："+p.name}
+     File(tmp,"verified.sha256").writeText(p.sha)
+     val d=dir(c,p);d.deleteRecursively();require(tmp.renameTo(d)){"无法安装模型"}
+     File(base,p.id+".tar.bz2.part").delete()
+    }finally{tmp.deleteRecursively()}
+   }else{File(root(c),p.id+".tar.bz2.part").delete()}
+   done+=p.size;progress(p.name+" 已就绪（本地）",(done*100/total).toInt())
   }
  }
  interface Engine:Closeable {fun recognize(a:FloatArray,rate:Int):String}
- fun engine(c:Context,p:NpuPack):Engine{
+ fun engine(c:Context,p:NpuPack,highPerformance:Boolean):Engine{
   require(supported()){"芯片不匹配：${device()}"};require(installed(c,p)){"尚未安装 "+p.name}
   val native=c.applicationInfo.nativeLibraryDir
   OfflineRecognizer.prependAdspLibraryPath(native)
   val d=dir(c,p)
-  fun qc(vararg bins:String)=QnnConfig(backendLib="libQnnHtp.so",systemLib="libQnnSystem.so",contextBinary=bins.joinToString(","){File(d,it).absolutePath})
+  fun qc(vararg bins:String)=QnnConfig(backendLib="libQnnHtp.so",systemLib="libQnnSystem.so",contextBinary=bins.joinToString(","){File(d,it).absolutePath},htpPerfMode=highPerformance)
   val tokens=File(d,"tokens.txt").absolutePath
   if(p.id=="xasr"){
    val r=OnlineRecognizer(config=OnlineRecognizerConfig(modelConfig=OnlineModelConfig(transducer=OnlineTransducerModelConfig(qnnConfig=qc("encoder.bin","decoder.bin","joiner.bin")),tokens=tokens,provider="qnn",modelType="zipformer",numThreads=1),enableEndpoint=false))

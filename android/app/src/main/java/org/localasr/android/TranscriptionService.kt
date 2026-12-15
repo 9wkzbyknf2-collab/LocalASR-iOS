@@ -38,6 +38,7 @@ class TranscriptionService: Service() {
   private const val ID=173
   const val STOP="org.localasr.android.STOP"
   const val PARALLEL="parallel_npu"
+  const val PERF="htp_performance"
   const val DIAGNOSTICS="实时运行诊断.tsv"
   const val PREPARE="org.localasr.android.PREPARE"
  }
@@ -84,11 +85,11 @@ class TranscriptionService: Service() {
   val preparing=intent?.action==PREPARE
   if(u==null&&!preparing){stopSelf();return START_NOT_STICKY}
   cancelled=false
-  snapshot=Snapshot(true,if(preparing)"准备 NPU 模型…" else "启动五模型 NPU 转录…")
+  snapshot=Snapshot(true,if(preparing)"解压内置 NPU 模型…" else "启动五模型 NPU 转录…")
   startForeground(ID,notification(snapshot,true))
   try {
    wake=getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"LocalASR:Transcription").apply {setReferenceCounted(false);acquire(6L*60*60*1000)}
-   worker=Thread { if(preparing)prepare() else process(requireNotNull(u),intent?.getBooleanExtra(PARALLEL,false)==true) }.also {it.start()}
+   worker=Thread { if(preparing)prepare() else process(requireNotNull(u),intent?.getBooleanExtra(PARALLEL,false)==true,intent?.getBooleanExtra(PERF,true)!=false) }.also {it.start()}
   } catch(e:Throwable){snapshot=Snapshot(status="启动失败："+e.message);finish()}
   return START_NOT_STICKY
  }
@@ -106,8 +107,8 @@ class TranscriptionService: Service() {
   val now=SystemClock.elapsedRealtime();if(now-lastNotify>=1000){lastNotify=now;try{manager.notify(ID,notification(snapshot,true))}catch(_:Exception){}}
  }
  private fun prepare(){
-  try{NpuModels.prepare(this,{checkCancelled()}){msg,pct->update(msg,pct)};snapshot=Snapshot(status="五个 NPU 模型已安装；可完全离线转录",progress=100)}
-  catch(e:Throwable){snapshot=Snapshot(status=if(cancelled)"模型安装已停止；已校验的模型保留" else "模型准备失败："+(e.message?:e.toString()))}
+  try{NpuModels.prepare(this,{checkCancelled()}){msg,pct->update(msg,pct)};snapshot=Snapshot(status="五个内置模型已就绪；无需联网",progress=100)}
+  catch(e:Throwable){snapshot=Snapshot(status=if(cancelled)"本地解压已停止；已校验的模型保留" else "模型准备失败："+(e.message?:e.toString()))}
   finally{finish()}
  }
  private fun thermalPause(){
@@ -124,7 +125,7 @@ class TranscriptionService: Service() {
  private fun clean(s:String)=s.replace(Regex("(^|[，。！？；、\\s])(?:嗯+|呃+|额+)(?=[，。！？；、\\s]|$)"),"$"+"1")
  data class Segment(val begin:Double,val end:Double)
  private data class Cached(val file:File,val rate:Int,val time:Segment)
- private fun process(u:Uri,parallel:Boolean){
+ private fun process(u:Uri,parallel:Boolean,highPerformance:Boolean){
   val cache=File(cacheDir,"asr-pcm-session")
   try{
    beginDiagnostics()
@@ -135,6 +136,7 @@ class TranscriptionService: Service() {
    val times=mutableListOf<Segment>()
    val transcripts=MutableList<List<String>>(NpuModels.packs.size){emptyList()}
    val report=StringBuilder("设备：").appendLine(NpuModels.device()).appendLine("模型推理：QNN HTP / v81；实际后端和并行程度须真机验证。").appendLine("模式："+(if(parallel)"双模型并行实验" else "单模型顺序"))
+   report.appendLine("HTP 高性能模式："+highPerformance).appendLine("Whisper：合并最多 3 个短分片，约 24–27 秒；统一时间窗投票。")
    val begin=SystemClock.elapsedRealtime()
    var seconds=0.0
    update("一次性解码音频，准备本地缓存…",0)
@@ -151,6 +153,8 @@ class TranscriptionService: Service() {
    }
    require(chunks.isNotEmpty()){"没有可转录音频"}
    event("CACHE_READY",chunks.size.toString()+" segments",audio=seconds)
+   val windows=chunks.chunked(3).flatMap{group->if(group.all{it.rate==group[0].rate})listOf(group) else group.map{listOf(it)}}
+   times.clear();times.addAll(windows.map{Segment(it.first().time.begin,it.last().time.end)})
    val completed=DoubleArray(NpuModels.packs.size)
    val modelStatus=Array(NpuModels.packs.size){"等待"}
    val elapsed=LongArray(NpuModels.packs.size)
@@ -171,21 +175,30 @@ class TranscriptionService: Service() {
     try{
      checkCancelled();progress(index,0.0,"加载")
      event("MODEL_START","initializing",pack.name)
-     val engine=synchronized(initLock){NpuModels.engine(this,pack)}
+     val engine=synchronized(initLock){NpuModels.engine(this,pack,highPerformance)}
      engine.use{
       event("MODEL_READY","loaded",pack.name)
-      for(chunk in chunks){
+      fun infer(parts:List<Cached>):String {
        checkCancelled();if(failure.get())error("另一模型失败")
        thermalPause()
-       val bytes=chunk.file.readBytes()
-       val a=FloatArray(bytes.size/4);ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(a)
+       val totalSamples=parts.sumOf{(it.file.length()/4).toInt()}
+       val a=FloatArray(totalSamples);var offset=0
+       for(chunk in parts){
+        val bytes=chunk.file.readBytes();val count=bytes.size/4
+        ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(a,offset,count);offset+=count
+       }
        val w=SystemClock.elapsedRealtime();val up=SystemClock.uptimeMillis()
-       event("CHUNK_START","inference begins",pack.name,chunk.time.begin)
-       val recognized=if(a.all{kotlin.math.abs(it)<0.000001f})"" else engine.recognize(a,chunk.rate)
-       out.add(recognized)
+       event("CHUNK_START","inference begins",pack.name,parts.first().time.begin)
+       val recognized=if(a.all{kotlin.math.abs(it)<0.000001f})"" else engine.recognize(a,parts.first().rate)
        val wall=SystemClock.elapsedRealtime()-w;val awake=SystemClock.uptimeMillis()-up
-       event("CHUNK_END","inference done",pack.name,chunk.time.end,wall,awake)
-       progress(index,chunk.time.end,ts(chunk.time.end).substringBefore(',')+" / "+ts(seconds).substringBefore(','),if(index==0)out.takeLast(30).joinToString("\n") else null)
+       val end=parts.last().time.end
+       event("CHUNK_END","inference done",pack.name,end,wall,awake)
+       progress(index,end,ts(end).substringBefore(',')+" / "+ts(seconds).substringBefore(','),if(index==0)out.takeLast(30).joinToString("\n") else null)
+       return recognized
+      }
+      for(window in windows){
+       val text=if(pack.id=="whisper")infer(window) else window.map{infer(listOf(it))}.joinToString(" ")
+       out.add(text)
       }
      }
      transcripts[index]=out;elapsed[index]=SystemClock.elapsedRealtime()-t0
@@ -202,7 +215,8 @@ class TranscriptionService: Service() {
      err?.let{throw it}
     }finally{pool.shutdown()}
    }else for(i in NpuModels.packs.indices)runModel(i)
-   NpuModels.packs.forEachIndexed{j,p->report.appendLine(p.name+"：请求 QNN HTP，"+transcripts[j].size+" 段，耗时 "+elapsed[j]/1000.0+" 秒")}
+   require(transcripts.all{it.size==times.size}){"模型时间窗不一致"}
+   NpuModels.packs.forEachIndexed{j,p->report.appendLine(p.name+"：请求 QNN HTP，"+transcripts[j].size+" 投票时间窗，耗时 "+elapsed[j]/1000.0+" 秒")}
    require(times.isNotEmpty()){"没有可转录音频"}
    update("五模型对齐投票中…",99)
    val raw=StringBuilder();val srt=StringBuilder();val edited=StringBuilder();val check=StringBuilder();var count=0

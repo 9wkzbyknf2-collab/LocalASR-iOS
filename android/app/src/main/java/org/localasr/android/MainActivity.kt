@@ -26,6 +26,7 @@ class MainActivity: Activity() {
  private lateinit var prepare:Button
  private lateinit var progress:ProgressBar
  private lateinit var parallel:CheckBox
+ private lateinit var highPerformance:CheckBox
  private lateinit var battery:Button
  private var uri:Uri?=null
  private var pending=""
@@ -39,16 +40,17 @@ class MainActivity: Activity() {
   uri=state?.getString("uri")?.let{Uri.parse(it)}
   pending=state?.getString("pending")?:""
   val root=LinearLayout(this).apply{orientation=LinearLayout.VERTICAL;setPadding(32,32,32,32)}
-  root.addView(TextView(this).apply{text="LocalASR · SM8850 NPU 0.4";textSize=24f})
-  root.addView(TextView(this).apply{text=NpuModels.device()+"\n首次下载安装五模型约 1.37GB；转录不联网。";textSize=14f})
-  prepare=Button(this).apply{text="安装 / 检查五个 NPU 模型";setOnClickListener{startForegroundService(Intent(this@MainActivity,TranscriptionService::class.java).setAction(TranscriptionService.PREPARE))}};root.addView(prepare)
+  root.addView(TextView(this).apply{text="LocalASR · SM8850 NPU 0.5 完整离线版";textSize=24f})
+  root.addView(TextView(this).apply{text=NpuModels.device()+"\n五个模型已经内置；首次仅本地解压校验，无需联网。";textSize=14f})
+  prepare=Button(this).apply{text="解压 / 检查五个内置模型";setOnClickListener{startForegroundService(Intent(this@MainActivity,TranscriptionService::class.java).setAction(TranscriptionService.PREPARE))}};root.addView(prepare)
   pick=Button(this).apply{text="导入录音或视频";setOnClickListener{startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply{type="*/*";addCategory(Intent.CATEGORY_OPENABLE);putExtra(Intent.EXTRA_MIME_TYPES,arrayOf("audio/*","video/*"))},1)}};root.addView(pick)
   parallel=CheckBox(this).apply{text="双模型并行（实验，仍使用 NPU）";isChecked=false};root.addView(parallel)
+  highPerformance=CheckBox(this).apply{text="NPU 高性能模式（可关闭以省电）";isChecked=true};root.addView(highPerformance)
   battery=Button(this).apply{text="检查后台电池限制";setOnClickListener{try{startActivity(Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))}catch(_:Exception){startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,Uri.parse("package:"+packageName)))}}};root.addView(battery)
   start=Button(this).apply{text="开始五模型 NPU 转录";setOnClickListener{
    val u=uri?:return@setOnClickListener
    start.isEnabled=false;pick.isEnabled=false;save.isEnabled=false
-   val i=Intent(this@MainActivity,TranscriptionService::class.java).setData(u).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION).putExtra(TranscriptionService.PARALLEL,parallel.isChecked)
+   val i=Intent(this@MainActivity,TranscriptionService::class.java).setData(u).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION).putExtra(TranscriptionService.PARALLEL,parallel.isChecked).putExtra(TranscriptionService.PERF,highPerformance.isChecked)
    try{startForegroundService(i)}catch(e:Exception){status.text=e.toString();start.isEnabled=true;pick.isEnabled=true}
   }};root.addView(start)
   stop=Button(this).apply{text="停止转录";setOnClickListener{startService(Intent(this@MainActivity,TranscriptionService::class.java).setAction(TranscriptionService.STOP))}};root.addView(stop)
@@ -79,7 +81,7 @@ class MainActivity: Activity() {
  }
  private fun render(){
   val s=TranscriptionService.snapshot
-  prepare.isEnabled=!s.running&&NpuModels.supported();pick.isEnabled=!s.running;start.isEnabled=!s.running&&uri!=null&&NpuModels.allReady(this)&&NpuModels.supported();stop.isEnabled=s.running;parallel.isEnabled=!s.running;save.isEnabled=java.io.File(filesDir,TranscriptionService.DIAGNOSTICS).isFile||(!s.running&&(s.results.isNotEmpty()||(java.io.File(filesDir,"last-results").listFiles()?.isNotEmpty()==true)))
+  prepare.isEnabled=!s.running&&NpuModels.supported();pick.isEnabled=!s.running;start.isEnabled=!s.running&&uri!=null&&NpuModels.allReady(this)&&NpuModels.supported();stop.isEnabled=s.running;parallel.isEnabled=!s.running;highPerformance.isEnabled=!s.running;save.isEnabled=java.io.File(filesDir,TranscriptionService.DIAGNOSTICS).isFile||(!s.running&&(s.results.isNotEmpty()||(java.io.File(filesDir,"last-results").listFiles()?.isNotEmpty()==true)))
   val pm=getSystemService(android.os.PowerManager::class.java);battery.text=if(pm.isIgnoringBatteryOptimizations(packageName))"系统电池优化：已豁免（仍需检查 HyperOS）" else "系统电池优化：点击检查 / 关闭限制"
   if(last!==s){last=s;status.text=s.status;output.text=s.output;progress.progress=s.progress}
  }
