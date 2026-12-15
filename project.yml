@@ -5,7 +5,7 @@ options:
 packages:
   Sherpa:
     url: https://github.com/k2-fsa/sherpa-onnx
-    branch: master
+    exactVersion: '2.0.1'
 targets:
   LocalASR:
     type: application
