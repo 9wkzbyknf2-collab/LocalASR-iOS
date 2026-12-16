@@ -1,6 +1,6 @@
 plugins { id 'com.android.application' version '8.7.3'; id 'org.jetbrains.kotlin.android' version '2.0.21' }
 android { namespace 'org.localasr.android'; compileSdk 35
- defaultConfig { applicationId 'org.localasr.android'; minSdk 26; targetSdk 34; versionCode 5; versionName '0.5-npu-full-offline'; ndk { abiFilters 'arm64-v8a' } }
+ defaultConfig { applicationId 'org.localasr.android'; minSdk 26; targetSdk 34; versionCode 6; versionName '0.6-npu-full-offline'; ndk { abiFilters 'arm64-v8a' } }
  sourceSets { main { assets.srcDir "$buildDir/bundled-assets" } }
  androidResources { noCompress += ['bz2'] }
  compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
