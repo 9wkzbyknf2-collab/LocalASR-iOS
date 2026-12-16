@@ -18,18 +18,18 @@ jobs:
       - name: Retrieve and verify existing build
         run: |
           set -euo pipefail
-          gh api "/repos/$GH_REPO/actions/artifacts/16942549644/zip" > artifact.zip
-          echo 'f3c6fcf8e037b95cb7124adbc89eee316f102e12cee85bce0358c08b1cea6f49  artifact.zip' | sha256sum -c -
+          gh api "/repos/$GH_REPO/actions/artifacts/16988267809/zip" > artifact.zip
+          echo '21a0cff63d13052529fdf26b6d066541fe721b09263e549ac812c32573d1b379  artifact.zip' | sha256sum -c -
           unzip artifact.zip
           rm artifact.zip
-          test -f LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE.apk
-          sha256sum LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE.apk > SHA256SUMS.txt
+          test -f LocalASR-SM8850-NPU-v0.6-FULL-OFFLINE.apk
+          sha256sum LocalASR-SM8850-NPU-v0.6-FULL-OFFLINE.apk > SHA256SUMS.txt
       - name: Publish APK as a GitHub release
         run: |
           set -euo pipefail
-          tag=v0.5-npu-full-offline
+          tag=v0.6-npu-full-offline
           if ! gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
-            gh release create "$tag" --repo "$GH_REPO" --target 2bb3b7fe3e90a82b0b8352f35d7de53393b3b883 --title "LocalASR v0.5 SM8850 Full Offline" --notes "Android SM8850 ARM64. Five bundled models; offline extraction. Experimental NPU performance improvements; device validation pending." --prerelease
+            gh release create "$tag" --repo "$GH_REPO" --target 01b8020c06aa41f5bc8801f8b902639ccf972f19 --title "LocalASR v0.6 SM8850 Full Offline" --notes "Android SM8850 ARM64. Five bundled models; offline extraction. New individual and ZIP share actions, duplicate export removed, NPU scheduling and background diagnostics. Device validation pending." --prerelease
           fi
-          gh release upload "$tag" LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE.apk SHA256SUMS.txt --repo "$GH_REPO" --clobber
+          gh release upload "$tag" LocalASR-SM8850-NPU-v0.6-FULL-OFFLINE.apk SHA256SUMS.txt --repo "$GH_REPO" --clobber
           gh release view "$tag" --repo "$GH_REPO" --json assets,url
