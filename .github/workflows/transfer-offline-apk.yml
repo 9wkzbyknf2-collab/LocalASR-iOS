@@ -1,0 +1,32 @@
+name: Transfer verified offline APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/transfer-offline-apk.yml']
+permissions:
+  actions: read
+  contents: read
+jobs:
+  transfer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Retrieve existing verified build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api /repos/${GITHUB_REPOSITORY}/actions/artifacts/16942549644/zip > artifact.zip
+          echo 'f3c6fcf8e037b95cb7124adbc89eee316f102e12cee85bce0358c08b1cea6f49  artifact.zip' | sha256sum -c -
+          unzip artifact.zip
+          rm artifact.zip
+          test -f LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE.apk
+          sha256sum LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE.apk
+      - name: Transfer APK to temporary file host
+        run: |
+          set -euo pipefail
+          curl --fail --show-error --silent --connect-timeout 30 --max-time 1800 -F "file=@LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE.apk" https://temp.sh/upload | tee transfer-link.txt
+          echo
+          grep -Eq '^https://temp\.sh/' transfer-link.txt
+          cat transfer-link.txt >> "$GITHUB_STEP_SUMMARY"
