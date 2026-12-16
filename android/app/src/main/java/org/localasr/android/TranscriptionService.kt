@@ -27,6 +27,9 @@ import android.content.IntentFilter
 import java.io.File
 import java.nio.ByteBuffer
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 class TranscriptionService: Service() {
@@ -38,13 +41,18 @@ class TranscriptionService: Service() {
   private const val ID=173
   const val STOP="org.localasr.android.STOP"
   const val PARALLEL="parallel_npu"
+  const val SCHEDULE="npu_schedule"
   const val PERF="htp_performance"
   const val DIAGNOSTICS="实时运行诊断.tsv"
   const val PREPARE="org.localasr.android.PREPARE"
  }
  @Volatile private var cancelled=false
  private var worker:Thread?=null
- private var wake:PowerManager.WakeLock?=null
+ @Volatile private var wake:PowerManager.WakeLock?=null
+ private val wakeGuard=Any()
+ private var watchdog:ScheduledExecutorService?=null
+ private val activeChunks=ConcurrentHashMap<String,Pair<Long,Long>>()
+ private val stallLogged=ConcurrentHashMap<String,Long>()
  private val pm get()=getSystemService(PowerManager::class.java)
  private val diagLock=Any()
  private val diag get()=File(filesDir,DIAGNOSTICS)
@@ -62,6 +70,30 @@ class TranscriptionService: Service() {
  private fun beginDiagnostics(){
   synchronized(diagLock){diag.writeText("epoch_ms\telapsed_ms\tuptime_ms\tscreen_interactive\tdoze\tbattery_allowlist\twakelock_held\tevent\tmodel\taudio_end_seconds\twall_ms\tawake_ms\tdetail\n")}
   monitoring=true;event("START","task started")
+  var previousWall=SystemClock.elapsedRealtime();var previousAwake=SystemClock.uptimeMillis()
+  watchdog=Executors.newSingleThreadScheduledExecutor().also { scheduler ->
+   scheduler.scheduleWithFixedDelay({
+    try{
+     if(!monitoring||cancelled)return@scheduleWithFixedDelay
+     val wall=SystemClock.elapsedRealtime();val awake=SystemClock.uptimeMillis()
+     val slept=((wall-previousWall)-(awake-previousAwake)).coerceAtLeast(0)
+     previousWall=wall;previousAwake=awake
+     if(slept>=1000)event("SYSTEM_SUSPEND","elapsedRealtime advanced while uptime paused",wall=slept)
+     synchronized(wakeGuard){
+      if(monitoring&&!cancelled&&wake?.isHeld==false){wake?.acquire(6L*60*60*1000);event("WAKELOCK_REACQUIRED","lock had expired or was released")}
+     }
+     val rt=Runtime.getRuntime()
+     val thermal=if(Build.VERSION.SDK_INT>=29)pm.currentThermalStatus else -1
+     event("HEARTBEAT","thermal="+thermal+"; java_heap_used="+(rt.totalMemory()-rt.freeMemory())+"; java_heap_max="+rt.maxMemory()+"; active="+activeChunks.keys.joinToString(","))
+     activeChunks.forEach{(name,times)->
+      if(awake-times.second>=30_000&&(awake-(stallLogged[name]?:0L)>=30_000)){
+       stallLogged[name]=awake
+       event("STALL_SUSPECTED","native inference pending; no unsafe concurrent release",name,wall=wall-times.first,awake=awake-times.second)
+      }
+     }
+    }catch(_:Exception){}
+   },15,15,TimeUnit.SECONDS)
+  }
  }
 
  private val manager get()=getSystemService(NotificationManager::class.java)
@@ -88,20 +120,22 @@ class TranscriptionService: Service() {
   snapshot=Snapshot(true,if(preparing)"解压内置 NPU 模型…" else "启动五模型 NPU 转录…")
   startForeground(ID,notification(snapshot,true))
   try {
-   wake=getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"LocalASR:Transcription").apply {setReferenceCounted(false);acquire(6L*60*60*1000)}
-   worker=Thread { if(preparing)prepare() else process(requireNotNull(u),intent?.getBooleanExtra(PARALLEL,false)==true,intent?.getBooleanExtra(PERF,true)!=false) }.also {it.start()}
+   synchronized(wakeGuard){wake=pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK,"LocalASR:Transcription").apply {setReferenceCounted(false);acquire(6L*60*60*1000)}}
+   val schedule=if(intent==null)0 else intent.getIntExtra(SCHEDULE,if(intent.getBooleanExtra(PARALLEL,false))2 else 0)
+   worker=Thread { if(preparing)prepare() else process(requireNotNull(u),schedule,intent?.getBooleanExtra(PERF,true)!=false) }.also {it.start()}
   } catch(e:Throwable){snapshot=Snapshot(status="启动失败："+e.message);finish()}
   return START_NOT_STICKY
  }
  private fun checkCancelled(){if(cancelled)throw InterruptedException("已停止转录")}
  private fun finish(){
   event("FINISH",snapshot.status);monitoring=false
-  try{wake?.let {if(it.isHeld)it.release()}}finally{wake=null}
+  watchdog?.shutdownNow();watchdog=null;activeChunks.clear();stallLogged.clear()
+  synchronized(wakeGuard){try{wake?.let {if(it.isHeld)it.release()}}finally{wake=null}}
   stopForeground(STOP_FOREGROUND_REMOVE)
   try{manager.notify(ID+1,notification(snapshot,false))}catch(_:Exception){}
   stopSelf()
  }
- override fun onDestroy(){cancelled=true;event("DESTROY","service destroyed");if(registered){unregisterReceiver(screenEvents);registered=false};wake?.let {if(it.isHeld)it.release()};super.onDestroy()}
+ override fun onDestroy(){cancelled=true;event("DESTROY","service destroyed");monitoring=false;watchdog?.shutdownNow();if(registered){unregisterReceiver(screenEvents);registered=false};synchronized(wakeGuard){wake?.let {if(it.isHeld)it.release()};wake=null};super.onDestroy()}
  @Synchronized private fun update(message:String,pct:Int,preview:String=snapshot.output){
   snapshot=Snapshot(true,message,pct.coerceIn(0,99),preview)
   val now=SystemClock.elapsedRealtime();if(now-lastNotify>=1000){lastNotify=now;try{manager.notify(ID,notification(snapshot,true))}catch(_:Exception){}}
@@ -116,16 +150,16 @@ class TranscriptionService: Service() {
   val pm=getSystemService(PowerManager::class.java)
   val prior=snapshot.status;var paused=false
   while(pm.currentThermalStatus>=PowerManager.THERMAL_STATUS_SEVERE){
-   checkCancelled();if(!paused){paused=true;update("设备温度过高，自动等待降温",snapshot.progress)}
+   checkCancelled();if(!paused){paused=true;event("THERMAL_PAUSE","thermal="+pm.currentThermalStatus);update("设备温度过高，自动等待降温",snapshot.progress)}
    Thread.sleep(1000)
   }
-  if(paused)update(prior,snapshot.progress)
+  if(paused){event("THERMAL_RESUME","thermal="+pm.currentThermalStatus);update(prior,snapshot.progress)}
  }
  private fun ts(v:Double):String {val n=(v*1000).toLong();return String.format(Locale.US,"%02d:%02d:%02d,%03d",n/3600000,n/60000%60,n/1000%60,n%1000)}
  private fun clean(s:String)=s.replace(Regex("(^|[，。！？；、\\s])(?:嗯+|呃+|额+)(?=[，。！？；、\\s]|$)"),"$"+"1")
  data class Segment(val begin:Double,val end:Double)
- private data class Cached(val file:File,val rate:Int,val time:Segment)
- private fun process(u:Uri,parallel:Boolean,highPerformance:Boolean){
+ private data class Cached(val file:File?,val samples:FloatArray?,val count:Int,val rate:Int,val time:Segment)
+ private fun process(u:Uri,schedule:Int,highPerformance:Boolean){
   val cache=File(cacheDir,"asr-pcm-session")
   try{
    beginDiagnostics()
@@ -133,9 +167,12 @@ class TranscriptionService: Service() {
    require(NpuModels.allReady(this)){"请先安装五个 NPU 模型"}
    cache.deleteRecursively();require(cache.mkdirs()){"无法创建本地音频缓存"}
    val chunks=mutableListOf<Cached>()
+   val ramLimit=minOf(64L*1024*1024,Runtime.getRuntime().maxMemory()/8)
+   var ramBytes=0L
+   var diskBytes=0L
    val times=mutableListOf<Segment>()
    val transcripts=MutableList<List<String>>(NpuModels.packs.size){emptyList()}
-   val report=StringBuilder("设备：").appendLine(NpuModels.device()).appendLine("模型推理：QNN HTP / v81；实际后端和并行程度须真机验证。").appendLine("模式："+(if(parallel)"双模型并行实验" else "单模型顺序"))
+   val report=StringBuilder("设备：").appendLine(NpuModels.device()).appendLine("模型推理：QNN HTP / v81；实际后端和并行程度须真机验证。").appendLine("模式："+when(schedule){0->"智能并行";2->"全程双模型并行实验";else->"单模型顺序"})
    report.appendLine("HTP 高性能模式："+highPerformance).appendLine("Whisper：合并最多 3 个短分片，约 24–27 秒；统一时间窗投票。")
    val begin=SystemClock.elapsedRealtime()
    var seconds=0.0
@@ -144,15 +181,21 @@ class TranscriptionService: Service() {
     checkCancelled()
     val start=seconds;seconds+=a.size.toDouble()/rate
     val seg=Segment(start,seconds);times.add(seg)
-    val f=File(cache,chunks.size.toString()+".pcm")
-    require(cache.usableSpace>a.size*4L+128_000_000L){"剩余空间不足，请至少留出 128 MB 缓存余量"}
-    val bytes=ByteBuffer.allocate(a.size*4).order(ByteOrder.LITTLE_ENDIAN)
-    bytes.asFloatBuffer().put(a);f.writeBytes(bytes.array())
-    chunks.add(Cached(f,rate,seg))
+    val size=a.size*4L
+    if(ramBytes+size<=ramLimit){
+     chunks.add(Cached(null,a,a.size,rate,seg));ramBytes+=size
+    }else{
+     val f=File(cache,chunks.size.toString()+".pcm")
+     require(cache.usableSpace>size+128_000_000L){"剩余空间不足，请至少留出 128 MB 缓存余量"}
+     val bytes=ByteBuffer.allocate(a.size*4).order(ByteOrder.LITTLE_ENDIAN)
+     bytes.asFloatBuffer().put(a);f.writeBytes(bytes.array())
+     chunks.add(Cached(f,null,a.size,rate,seg));diskBytes+=size
+    }
     if(chunks.size%8==0){event("CACHE_PROGRESS","decoded",audio=seconds);update("音频预解码 · "+ts(seconds),if(total>0)(seconds/total*5).toInt().coerceIn(0,5) else 0)}
    }
    require(chunks.isNotEmpty()){"没有可转录音频"}
-   event("CACHE_READY",chunks.size.toString()+" segments",audio=seconds)
+   event("CACHE_READY",chunks.size.toString()+" segments; ram_bytes="+ramBytes+"; disk_bytes="+diskBytes,audio=seconds)
+   report.appendLine("PCM 缓存：内存 "+ramBytes+" bytes；磁盘 "+diskBytes+" bytes")
    val windows=chunks.chunked(3).flatMap{group->if(group.all{it.rate==group[0].rate})listOf(group) else group.map{listOf(it)}}
    times.clear();times.addAll(windows.map{Segment(it.first().time.begin,it.last().time.end)})
    val completed=DoubleArray(NpuModels.packs.size)
@@ -181,15 +224,20 @@ class TranscriptionService: Service() {
       fun infer(parts:List<Cached>):String {
        checkCancelled();if(failure.get())error("另一模型失败")
        thermalPause()
-       val totalSamples=parts.sumOf{(it.file.length()/4).toInt()}
-       val a=FloatArray(totalSamples);var offset=0
-       for(chunk in parts){
-        val bytes=chunk.file.readBytes();val count=bytes.size/4
-        ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(a,offset,count);offset+=count
+       val totalSamples=parts.sumOf{it.count}
+       val a=if(parts.size==1&&parts[0].samples!=null)requireNotNull(parts[0].samples) else FloatArray(totalSamples).also{target->
+        var offset=0
+        for(chunk in parts){
+         val samples=chunk.samples
+         if(samples!=null)samples.copyInto(target,offset)
+         else ByteBuffer.wrap(requireNotNull(chunk.file).readBytes()).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(target,offset,chunk.count)
+         offset+=chunk.count
+        }
        }
        val w=SystemClock.elapsedRealtime();val up=SystemClock.uptimeMillis()
        event("CHUNK_START","inference begins",pack.name,parts.first().time.begin)
-       val recognized=if(a.all{kotlin.math.abs(it)<0.000001f})"" else engine.recognize(a,parts.first().rate)
+       activeChunks[pack.name]=Pair(w,up)
+       val recognized=try{if(a.all{kotlin.math.abs(it)<0.000001f})"" else engine.recognize(a,parts.first().rate)}finally{activeChunks.remove(pack.name);stallLogged.remove(pack.name)}
        val wall=SystemClock.elapsedRealtime()-w;val awake=SystemClock.uptimeMillis()-up
        val end=parts.last().time.end
        event("CHUNK_END","inference done",pack.name,end,wall,awake)
@@ -206,34 +254,39 @@ class TranscriptionService: Service() {
      progress(index,seconds,"完成")
     }catch(e:Throwable){failure.set(true);event("MODEL_ERROR",e.toString(),pack.name);throw e}
    }
-   if(parallel){
+   fun runParallel(indices:List<Int>){
     val pool=Executors.newFixedThreadPool(2)
     try{
-     val futures=NpuModels.packs.indices.map{i->pool.submit(Runnable{if(!failure.get())runModel(i)})}
+     val futures=indices.map{i->pool.submit(Runnable{if(!failure.get())runModel(i)})}
      var err:Throwable?=null
      for(f in futures){try{f.get()}catch(e:Exception){if(err==null)err=e.cause?:e}}
      err?.let{throw it}
     }finally{pool.shutdown()}
-   }else for(i in NpuModels.packs.indices)runModel(i)
+   }
+   when(schedule){
+    0->{runParallel(listOf(0,1));for(i in 2 until NpuModels.packs.size)runModel(i)}
+    2->runParallel(NpuModels.packs.indices.toList())
+    else->for(i in NpuModels.packs.indices)runModel(i)
+   }
    require(transcripts.all{it.size==times.size}){"模型时间窗不一致"}
    NpuModels.packs.forEachIndexed{j,p->report.appendLine(p.name+"：请求 QNN HTP，"+transcripts[j].size+" 投票时间窗，耗时 "+elapsed[j]/1000.0+" 秒")}
    require(times.isNotEmpty()){"没有可转录音频"}
    update("五模型对齐投票中…",99)
-   val raw=StringBuilder();val srt=StringBuilder();val edited=StringBuilder();val check=StringBuilder();var count=0
+   val srt=StringBuilder();val edited=StringBuilder();val check=StringBuilder();var count=0
    for(i in times.indices){
     checkCancelled();val variants=transcripts.map{it[i]}
     val vote=Consensus.vote(variants);val line=clean(vote.text).ifBlank{vote.text}
-    raw.appendLine(variants[0])
     if(line.isNotBlank()){count++;edited.appendLine(line);srt.appendLine(count).appendLine(ts(times[i].begin)+" --> "+ts(times[i].end)).appendLine(line).appendLine()}
     if(vote.uncertain){check.appendLine(ts(times[i].begin)+" --> "+ts(times[i].end));NpuModels.packs.forEachIndexed{j,p->check.appendLine(p.name+"："+variants[j])}; check.appendLine("投票："+line).appendLine()}
    }
    report.appendLine("音频秒："+times.last().end).appendLine("总耗时秒："+(android.os.SystemClock.elapsedRealtime()-begin)/1000.0)
-   val results=linkedMapOf("五模型投票逐字稿.txt" to edited.toString(),"Paraformer原始逐字稿.txt" to raw.toString(),"字幕.srt" to srt.toString(),"待核对.txt" to check.toString(),"性能报告.txt" to report.toString())
+   val results=linkedMapOf("五模型投票逐字稿.txt" to edited.toString(),"字幕.srt" to srt.toString(),"待核对.txt" to check.toString(),"性能报告.txt" to report.toString())
    NpuModels.packs.forEachIndexed{j,p->results[p.name+"-原始逐字稿.txt"]=transcripts[j].joinToString("\n")}
    event("RESULT","vote completed",audio=seconds)
    // Completed exports survive Activity recreation and process restarts.
    val saved=java.io.File(filesDir,"last-results");saved.mkdirs()
    for((name,body) in results)java.io.File(saved,name).writeText(body)
+   File(saved,"Paraformer原始逐字稿.txt").delete()
    snapshot=Snapshot(false,"完成 · 五模型 NPU 投票 · "+count+" 段",100,edited.toString(),results)
   }catch(e:Throwable){snapshot=snapshot.copy(running=false,status=if(cancelled)"已停止转录" else "NPU 转录失败（未自动改用 CPU/GPU）："+e.toString())}
   finally{cache.deleteRecursively();finish()}
