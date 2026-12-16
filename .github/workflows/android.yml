@@ -68,21 +68,21 @@ jobs:
           df -h
           key="$RUNNER_TEMP/localasr-debug.keystore"
           keytool -genkeypair -keystore "$key" -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=LocalASR Debug,O=LocalASR,C=US"
-          "$tools/apksigner" sign --ks "$key" --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android --out LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE.apk full-aligned.apk
-          "$tools/zipalign" -c -P 16 4 LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE.apk
+          "$tools/apksigner" sign --ks "$key" --ks-key-alias androiddebugkey --ks-pass pass:android --key-pass pass:android --out LocalASR-SM8850-NPU-v0.6-FULL-OFFLINE.apk full-aligned.apk
+          "$tools/zipalign" -c -P 16 4 LocalASR-SM8850-NPU-v0.6-FULL-OFFLINE.apk
           rm full-aligned.apk
       - name: Verify APK signature and NPU runtime
         run: |
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE.apk
-          unzip -l LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE.apk | grep -E 'libQnnHtpV81|libsherpa-onnx-jni|libQnnHtp.so|libQnnSystem.so'
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose LocalASR-SM8850-NPU-v0.6-FULL-OFFLINE.apk
+          unzip -l LocalASR-SM8850-NPU-v0.6-FULL-OFFLINE.apk | grep -E 'libQnnHtpV81|libsherpa-onnx-jni|libQnnHtp.so|libQnnSystem.so'
           for lib in libQnnHtpV81Stub.so libQnnHtpV81Skel.so libQnnHtp.so libQnnSystem.so libsherpa-onnx-jni.so; do
-            unzip -Z1 LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE.apk | grep -Fx "lib/arm64-v8a/$lib"
+            unzip -Z1 LocalASR-SM8850-NPU-v0.6-FULL-OFFLINE.apk | grep -Fx "lib/arm64-v8a/$lib"
           done
       - name: Verify all five models are contained in signed APK
-        run: python3 android/bundle-models.py verify-apk LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE.apk
+        run: python3 android/bundle-models.py verify-apk LocalASR-SM8850-NPU-v0.6-FULL-OFFLINE.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE
-          path: LocalASR-SM8850-NPU-v0.5-FULL-OFFLINE.apk
+          name: LocalASR-SM8850-NPU-v0.6-FULL-OFFLINE
+          path: LocalASR-SM8850-NPU-v0.6-FULL-OFFLINE.apk
           compression-level: 0
           retention-days: 7
